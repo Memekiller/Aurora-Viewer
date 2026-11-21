@@ -892,6 +892,8 @@ impl Scene {
                 moved.push(index..index + 1);
             }
         }
+        // the cloth of our rigged attachments, from the skeleton as posed
+        self.update_cloth(world, now, &mut moved);
         renderer.set_palette_slots(&self.palettes, &posed, PALETTE_JOINTS);
         renderer.set_rt_own_palette(self.palette_slots.get(&world.agent_id).map(|s| *s * PALETTE_JOINTS as u32));
         for range in moved {

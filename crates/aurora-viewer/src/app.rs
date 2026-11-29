@@ -7107,6 +7107,9 @@ impl App {
         {
             self.thunder_demo_done = true;
             self.thunder.strike(Instant::now(), Some(m));
+            if let Some(d) = self.camera.forward().truncate().try_normalize() {
+                self.thunder.scratch_aim_last(d);
+            }
         }
         self.thunder.update(self.audio_engine.as_ref(), &input, Instant::now());
     }

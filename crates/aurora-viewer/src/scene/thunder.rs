@@ -326,6 +326,7 @@ impl Default for Thunder {
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0x9e37_79b9, |d| d.as_nanos() as u64)
             | 1;
+        let seed = if scratch_hold() { 0x5eed_1234_abcd_0001 } else { seed };
         Self {
             seed,
             next: None,
@@ -440,7 +441,7 @@ impl Thunder {
             strokes.push((t, amp * bright));
             t += 0.04 + self.rand() * 0.14;
         }
-        let bolt = (d <= BOLT_FARTHEST && self.rand() < 0.85).then(|| self.bolt(from, d));
+        let bolt = (d <= BOLT_FARTHEST && (scratch_hold() || self.rand() < 0.85)).then(|| self.bolt(from, d));
         self.flashes.push(Flash {
             at: now,
             leader,
@@ -499,7 +500,7 @@ impl Thunder {
         let mut brightest = (0.0f32, self.flash_at);
         self.flashes.retain(|f| {
             let t = now.saturating_duration_since(f.at).as_secs_f32();
-            if t > 1.5 {
+            if t > 1.5 && !scratch_hold() {
                 return false;
             }
             let mut this = 0.0;
@@ -631,7 +632,7 @@ impl Thunder {
             let Some(bolt) = &f.bolt else {
                 continue;
             };
-            let t = now.saturating_duration_since(f.at).as_secs_f32();
+            let t = if scratch_hold() { f.strokes[0].0 + 0.004 } else { now.saturating_duration_since(f.at).as_secs_f32() };
             // the leader: segments lit as it comes down, faint; then each
             // stroke lights the channel at once and it fades in a few
             // hundredths of a second, with a faint afterglow; the forks only
@@ -971,5 +972,22 @@ mod tests {
         let mut far = seeded();
         far.strike(t0, Some(5500.0));
         assert!(far.flashes[0].bolt.is_none());
+    }
+}
+
+// SCRATCH (never committed): hold a forced strike's bolt for captures.
+fn scratch_hold() -> bool {
+    std::env::var_os("AURORA_SCRATCH_BOLT").is_some()
+}
+
+impl Thunder {
+    /// SCRATCH: aim the last strike along `dir`.
+    pub fn scratch_aim_last(&mut self, dir: Vec2) {
+        if let Some(f) = self.flashes.last_mut() {
+            f.from = dir;
+            if let Some(b) = &mut f.bolt {
+                b.from = dir;
+            }
+        }
     }
 }

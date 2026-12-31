@@ -188,7 +188,8 @@ mod tests {
         crate::ui::widgets::steady_tests::assert_window_steady(
             WINDOW,
             &[Vec2::new(430.0, 480.0), Vec2::new(520.0, 520.0)],
-            way(Variant::All),
+            // the rows below it scroll when the text is large
+            aurora_i18n::tr!("voice-test-open-folder"),
             VoiceTestUi::default,
             |ui, ctx, p| {
                 ui.show(ctx, p, &sample(), true);

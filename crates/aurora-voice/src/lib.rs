@@ -37,8 +37,10 @@ pub mod protocol;
 mod receive_gain;
 mod session;
 mod state;
+pub mod test_mode;
 mod transmit;
 mod transport;
+mod wire;
 
 use std::sync::{Arc, OnceLock};
 use std::thread;
@@ -96,6 +98,9 @@ pub struct VoiceConnectParams {
     /// STUN server URLs overriding the grid defaults (e.g. OpenSim's
     /// `SimulatorFeatures` STUN list). `None` = Second Life servers for `grid`.
     pub stun_servers: Option<Vec<String>>,
+    /// The connection test of a test build ([`test_mode`]); `None` for an
+    /// ordinary session.
+    pub test: Option<test_mode::TestRole>,
 }
 
 /// A running voice session. Dropping it (or calling
@@ -476,6 +481,7 @@ mod tests {
             channel: ChannelKind::Local { parcel_local_id: None },
             grid: "agni".into(),
             stun_servers: None,
+            test: None,
         }
     }
 

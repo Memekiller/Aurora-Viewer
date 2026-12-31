@@ -3,6 +3,7 @@
 //! failure is scoped to one bound socket and destination, never a device
 //! name. No alternate source, direct socket or external probe is created.
 
+use crate::wire::{Sending, Wire};
 use parking_lot::Mutex;
 use std::{
     collections::HashMap,
@@ -193,6 +194,8 @@ fn binding(bytes: &[u8]) -> bool {
 #[derive(Debug)]
 struct ObservedUdp {
     inner: Arc<dyn AsyncUdpSocket>,
+    /// The connection test's attempt; None in an ordinary session.
+    wire: Option<Arc<Wire>>,
     routes: Mutex<Routes>,
     // For non-Binding writes we only observe errors. Do not lock or
     // change pacing for ordinary media packets.
@@ -200,12 +203,13 @@ struct ObservedUdp {
 }
 
 impl ObservedUdp {
-    fn wrap(inner: Arc<dyn AsyncUdpSocket>, link: Option<tokio::sync::watch::Receiver<bool>>) -> Self {
+    fn wrap(inner: Arc<dyn AsyncUdpSocket>, link: Option<tokio::sync::watch::Receiver<bool>>, wire: Option<Arc<Wire>>) -> Self {
         TOTAL.opened.fetch_add(1, Relaxed);
         let live = TOTAL.live.fetch_add(1, Relaxed) + 1;
         TOTAL.peak.fetch_max(live, Relaxed);
         Self {
             inner,
+            wire,
             write_errors: AtomicU64::default(),
             routes: Mutex::new(Routes {
                 blocked: HashMap::new(),
@@ -240,9 +244,54 @@ impl AsyncUdpSocket for ObservedUdp {
         self.inner.max_gro_segments()
     }
     fn poll_recv(&self, cx: &mut Context<'_>, bufs: &mut [IoSliceMut<'_>], meta: &mut [RecvMeta]) -> Poll<io::Result<usize>> {
-        self.inner.poll_recv(cx, bufs, meta)
+        let Some(wire) = &self.wire else {
+            return self.inner.poll_recv(cx, bufs, meta);
+        };
+        let result = std::task::ready!(self.inner.poll_recv(cx, bufs, meta));
+        match &result {
+            Ok(n) => {
+                for (buf, meta) in bufs.iter().zip(meta.iter()).take(*n) {
+                    for packet in buf[..meta.len].chunks(meta.stride.max(1)) {
+                        wire.received(packet, meta.addr);
+                    }
+                }
+            }
+            Err(_) => wire.receive_failed(),
+        }
+        Poll::Ready(result)
     }
     fn poll_send(&self, cx: &mut Context<'_>, tx: &Transmit<'_>) -> Poll<io::Result<usize>> {
+        let Some(wire) = &self.wire else {
+            return self.send(cx, tx);
+        };
+        let changed = match wire.sending(tx.contents) {
+            Sending::AsIs => None,
+            Sending::Skip => {
+                wire.skipped();
+                return Poll::Ready(Ok(tx.contents.len()));
+            }
+            Sending::Instead(raw) => Some(raw),
+        };
+        let contents = changed.as_deref().unwrap_or(tx.contents);
+        let result = std::task::ready!(self.send(
+            cx,
+            &Transmit {
+                destination: tx.destination,
+                ecn: tx.ecn,
+                contents,
+                segment_size: tx.segment_size,
+                src_ip: tx.src_ip,
+            }
+        ));
+        for packet in contents.chunks(tx.segment_size.unwrap_or(contents.len()).max(1)) {
+            wire.sent(packet, result.is_ok());
+        }
+        Poll::Ready(result.map(|_| tx.contents.len()))
+    }
+}
+
+impl ObservedUdp {
+    fn send(&self, cx: &mut Context<'_>, tx: &Transmit<'_>) -> Poll<io::Result<usize>> {
         let dst = tx.destination;
         let check = tx.segment_size.is_none() && binding(tx.contents);
         if check {
@@ -292,7 +341,11 @@ impl AsyncUdpSocket for ObservedUdp {
 
 /// Delegate all runtime operations to the same Tokio runtime as before.
 #[derive(Debug)]
-pub(crate) struct VoiceRuntime(pub Option<tokio::sync::watch::Receiver<bool>>);
+pub(crate) struct VoiceRuntime {
+    pub link: Option<tokio::sync::watch::Receiver<bool>>,
+    /// The connection test's attempt; None in an ordinary session.
+    pub wire: Option<Arc<Wire>>,
+}
 type Job<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 impl Runtime for VoiceRuntime {
     fn spawn(&self, future: Job<'static, ()>) -> Box<dyn JoinHandle> {
@@ -303,8 +356,11 @@ impl Runtime for VoiceRuntime {
         }))
     }
     fn wrap_udp_socket(&self, socket: std::net::UdpSocket) -> io::Result<Arc<dyn AsyncUdpSocket>> {
-        let inner = TokioRuntime.wrap_udp_socket(socket)?;
-        Ok(Arc::new(ObservedUdp::wrap(inner, self.0.clone())))
+        let inner = match &self.wire {
+            Some(wire) => wire.wrap(socket, |socket| TokioRuntime.wrap_udp_socket(socket))?,
+            None => TokioRuntime.wrap_udp_socket(socket)?,
+        };
+        Ok(Arc::new(ObservedUdp::wrap(inner, self.link.clone(), self.wire.clone())))
     }
     fn wrap_tcp_listener(&self, l: std::net::TcpListener) -> io::Result<Arc<dyn AsyncTcpListener>> {
         TokioRuntime.wrap_tcp_listener(l)
@@ -405,7 +461,7 @@ mod tests {
                 assert!(mock.send_to(&check, dst).await.is_err());
             }
             assert_eq!(mock.sends.swap(0, Relaxed), 150);
-            let socket = ObservedUdp::wrap(mock.clone(), Some(rx));
+            let socket = ObservedUdp::wrap(mock.clone(), Some(rx), None);
             for _ in 0..150 {
                 assert!(socket.send_to(&check, dst).await.is_err());
                 // Silent server: the OS accepts every write. Even the check
@@ -424,7 +480,7 @@ mod tests {
             assert_eq!(mock.sends.load(Relaxed), 160);
             mock.fail.store(false, Relaxed);
             // A newly bound interface has its own cooldown state.
-            let fresh = ObservedUdp::wrap(mock.clone(), None);
+            let fresh = ObservedUdp::wrap(mock.clone(), None, None);
             assert!(fresh.send_to(&check, dst).await.is_ok());
             link.send_replace(true);
             link.send_replace(false);
@@ -469,7 +525,7 @@ mod tests {
             // proxy-guard: local lifecycle check only, never sends.
             let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
             let addr = udp.local_addr().unwrap();
-            let socket = VoiceRuntime(None).wrap_udp_socket(udp).unwrap();
+            let socket = VoiceRuntime { link: None, wire: None }.wrap_udp_socket(udp).unwrap();
             drop(socket);
             // proxy-guard: rebind the same loopback port without sending.
             drop(std::net::UdpSocket::bind(addr).unwrap());

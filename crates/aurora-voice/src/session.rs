@@ -53,7 +53,9 @@ use crate::link_stats::{self, ArrivalLag, LinkStats, RtcpView, STATS_PERIOD};
 use crate::protocol::{self, AUDIO_TRACK_ID, DATA_CHANNEL_LABEL, LocalCandidate, STREAM_ID};
 use crate::receive_gain::{GainRamp, ReceiveGain};
 use crate::state::{LocalPrefs, ParticipantTable, SpatialState};
+use crate::test_mode::{Running, TestRole};
 use crate::transmit::{FRAME_DURATION, OPUS_SILENCE, Payload, Transmitter, TxControl};
+use crate::wire::{Stage, Wire};
 use crate::{VoiceConnectParams, VoiceHttp, VoiceStatus};
 
 /// `UPDATE_THROTTLE_SECONDS`: state machine / position update period.
@@ -65,7 +67,7 @@ const DISCONNECT_RENEGOTIATE_DELAY: Duration = Duration::from_secs(10);
 /// How long to wait for ICE gathering before sending the offer anyway.
 const GATHER_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long the peer connection may take to come up after the answer.
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 /// Delay between two connectivity checks of one candidate pair (the
 /// webrtc-rs default).
 const ICE_CHECK_INTERVAL: Duration = Duration::from_millis(200);
@@ -178,6 +180,23 @@ pub(crate) async fn run(
     let mut link = http.link.clone();
     let mut delay = Duration::ZERO;
     loop {
+        // the connection test chooses how to connect, and stops by itself
+        let mut variant = None;
+        match &params.test {
+            Some(TestRole::Main(test)) => match test.next() {
+                Some((next, pause)) => {
+                    variant = Some(next);
+                    delay = delay.max(pause);
+                }
+                None => {
+                    log::info!("voice test: no variant connected, stopped");
+                    shared.set_status(VoiceStatus::Error("voice test finished without a connection".into()));
+                    wait_shutdown(&mut cmd_rx).await;
+                    break;
+                }
+            },
+            Some(TestRole::Follower(_)) | None => {}
+        }
         tokio::select! {
             biased;
             _ = wait_shutdown(&mut cmd_rx) => break,
@@ -186,7 +205,22 @@ pub(crate) async fn run(
         if !delay.is_zero() {
             crate::transport::retry();
         }
-        if let Outcome::Shutdown = connect_once(&http, &params, &sink, &shared, &mut cmd_rx).await {
+        let mut running = match (&params.test, variant) {
+            (Some(TestRole::Main(test)), Some(variant)) => Some(test.begin(variant)),
+            _ => None,
+        };
+        let outcome = connect_once(&http, &params, &sink, &shared, &mut cmd_rx, running.as_ref()).await;
+        if let Some(running) = &mut running {
+            if matches!(outcome, Outcome::Shutdown) {
+                running.interrupted();
+            } else if let VoiceStatus::Error(why) = &*shared.status.lock() {
+                running
+                    .wire
+                    .failed(why.split_once(':').map_or(why.as_str(), |(what, _)| what).to_owned());
+            }
+        }
+        drop(running);
+        if let Outcome::Shutdown = outcome {
             break;
         }
         shared.participants.lock().clear();
@@ -349,6 +383,12 @@ async fn build_peer_connection(
     let settings = SettingEngineBuilder::new()
         .with_multicast_dns_mode(mdns)
         .with_ice_connection_attempts(Some(ICE_CHECK_INTERVAL), Some(ICE_MAX_CHECKS));
+    let settings = if handler.wire.as_ref().is_some_and(|w| w.changes.short_credentials) {
+        // cricket::ICE_UFRAG_LENGTH and ICE_PWD_LENGTH (libwebrtc)
+        settings.with_ice_credentials(ice_random(4), ice_random(24))
+    } else {
+        settings
+    };
     #[cfg(test)]
     let settings = if tests::LOOPBACK_ONLY.load(Ordering::Relaxed) {
         tests::restrict_to_loopback(settings)
@@ -360,13 +400,28 @@ async fn build_peer_connection(
         .with_media_engine(media)
         .with_interceptor_registry(registry)
         .with_setting_engine(settings.build())
-        .with_runtime(Arc::new(crate::transport::VoiceRuntime(handler.link.clone())))
+        .with_runtime(Arc::new(crate::transport::VoiceRuntime {
+            link: handler.link.clone(),
+            wire: handler.wire.clone(),
+        }))
         .with_handler(handler)
         .with_udp_addrs(udp_addrs.to_vec())
         .build()
         .await
         .map_err(|e| e.to_string())?;
     Ok(Arc::new(pc))
+}
+
+/// Random `ice-char`s (RFC 8839 §5.4).
+fn ice_random(len: usize) -> String {
+    const CHARS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let bytes = std::iter::repeat_with(|| uuid::Uuid::new_v4().into_bytes()).flat_map(|id| {
+        // the other bytes hold the UUID's version and variant
+        [
+            id[0], id[1], id[2], id[3], id[4], id[5], id[10], id[11], id[12], id[13], id[14], id[15],
+        ]
+    });
+    bytes.take(len).map(|b| char::from(CHARS[usize::from(b & 63)])).collect()
 }
 
 /// Peer connection callbacks. webrtc 0.21 awaits them inline on its driver,
@@ -383,6 +438,8 @@ struct Handler {
     shared: Arc<Shared>,
     stats: Arc<LinkStats>,
     stop: watch::Receiver<bool>,
+    /// The connection test's attempt; None in an ordinary session.
+    wire: Option<Arc<Wire>>,
 }
 
 impl Handler {
@@ -405,6 +462,9 @@ impl PeerConnectionEventHandler for Handler {
 
     async fn on_ice_connection_state_change(&self, state: RTCIceConnectionState) {
         log::info!("voice: ICE {state}");
+        if let (Some(wire), RTCIceConnectionState::Connected) = (&self.wire, state) {
+            wire.reached(Stage::Path);
+        }
     }
 
     async fn on_ice_gathering_state_change(&self, state: RTCIceGatheringState) {
@@ -739,6 +799,7 @@ async fn connect_once(
     sink: &Arc<Mutex<VoiceSink>>,
     shared: &Arc<Shared>,
     cmd_rx: &mut mpsc::UnboundedReceiver<Cmd>,
+    running: Option<&Running>,
 ) -> Outcome {
     let (stop_tx, stop_rx) = watch::channel(false);
     let (ev_tx, ev_rx) = mpsc::unbounded_channel::<Event>();
@@ -753,6 +814,10 @@ async fn connect_once(
         shared: shared.clone(),
         stats: Arc::new(LinkStats::default()),
         stop: stop_rx.clone(),
+        wire: match &params.test {
+            Some(TestRole::Follower(variant)) => Some(Arc::new(Wire::new(variant.changes()))),
+            _ => running.map(|r| r.wire.clone()),
+        },
     });
     let setup = tokio::select! {
         result=new_peer_connection(params,handler.clone())=>result,
@@ -766,7 +831,7 @@ async fn connect_once(
             return Outcome::Retry;
         }
     };
-    let outcome = negotiate_and_run(http, params, shared, cmd_rx, &pc, &handler, ev_rx, stop_rx).await;
+    let outcome = negotiate_and_run(http, params, shared, cmd_rx, &pc, &handler, ev_rx, stop_rx, running).await;
     let _ = stop_tx.send(true);
     if !matches!(tokio::time::timeout(Duration::from_secs(1), pc.close()).await, Ok(Ok(_))) {
         crate::transport::close_error();
@@ -789,6 +854,7 @@ async fn negotiate_and_run(
     handler: &Arc<Handler>,
     mut ev_rx: mpsc::UnboundedReceiver<Event>,
     stop_rx: watch::Receiver<bool>,
+    running: Option<&Running>,
 ) -> Outcome {
     let fail = |msg: String| {
         log::warn!("voice: {}", msg.split_once(':').map_or(msg.as_str(), |(context, _)| context));
@@ -848,19 +914,31 @@ async fn negotiate_and_run(
         Ok(o) => o,
         Err(e) => return fail(format!("cannot create offer: {e}")),
     };
+    let wire = handler.wire.as_deref();
+    // connection test: the offer goes at once and the candidates follow, as
+    // LLWebRTCPeerConnectionImpl::OnSuccess and OnIceCandidate do
+    let late = wire.is_some_and(|w| w.changes.trickle) && params.signaling_cap_url.as_deref().is_some_and(|u| !u.is_empty());
+    let bare_offer = late.then(|| offer.sdp.clone());
     if let Err(e) = pc.set_local_description(offer).await {
         return fail(format!("cannot set local description: {e}"));
     }
-    tokio::select! {
-        _=wait_shutdown(cmd_rx)=>return Outcome::Shutdown,
-        _=handler.gathered.notified()=>{},
-        _=tokio::time::sleep(GATHER_TIMEOUT)=>{
-        log::info!("voice: ICE gathering not complete after {GATHER_TIMEOUT:?}, sending offer anyway");
-    }}
-    log::info!("voice: offer with {}", ice_report::offered_kinds(&handler.candidates.lock()));
-    let offer_sdp = match pc.local_description().await {
-        Some(d) => protocol::mangle_offer_sdp(&d.sdp),
-        None => return fail("no local description".into()),
+    if !late {
+        tokio::select! {
+            _=wait_shutdown(cmd_rx)=>return Outcome::Shutdown,
+            _=handler.gathered.notified()=>{},
+            _=tokio::time::sleep(GATHER_TIMEOUT)=>{
+            log::info!("voice: ICE gathering not complete after {GATHER_TIMEOUT:?}, sending offer anyway");
+        }}
+        let kinds = ice_report::offered_kinds(&handler.candidates.lock());
+        log::info!("voice: offer with {kinds}");
+        if let Some(wire) = wire {
+            wire.offered(kinds, false);
+        }
+    }
+    let offer_sdp = match (bare_offer, pc.local_description().await) {
+        (Some(sdp), _) => protocol::mangle_offer_sdp(&protocol::trickle_offer(&sdp)),
+        (None, Some(d)) => protocol::mangle_offer_sdp(&d.sdp),
+        (None, None) => return fail("no local description".into()),
     };
 
     // ProvisionVoiceAccountRequest with the offer.
@@ -876,6 +954,12 @@ async fn negotiate_and_run(
         },
         Err(e) => {
             let status = status_for_provision_error(&e);
+            if let Some(wire) = wire {
+                wire.failed(match &e {
+                    PostError::Status(code) => format!("the region answered HTTP {code}"),
+                    PostError::Transport(_) => "the region did not answer".into(),
+                });
+            }
             log::warn!("voice: provisioning failed: {e:?}");
             shared.set_status(status);
             return Outcome::Retry;
@@ -885,12 +969,18 @@ async fn negotiate_and_run(
     log::debug!("voice: answer ICE: {}", protocol::answer_ice_summary(&answer.sdp));
 
     let outcome = async {
+        if let Some(wire) = wire {
+            wire.answered(&answer.sdp);
+        }
         let remote = match RTCSessionDescription::answer(answer.sdp) {
             Ok(d) => d,
             Err(e) => return fail(format!("invalid answer SDP: {e}")),
         };
         if let Err(e) = pc.set_remote_description(remote).await {
             return fail(format!("cannot set remote description: {e}"));
+        }
+        if let Some(wire) = wire {
+            wire.reached(Stage::Checking);
         }
         // webrtc 0.21 stamps each sample with the payload type it is given;
         // use the one negotiated for the sender, as 0.17 did when binding.
@@ -906,7 +996,10 @@ async fn negotiate_and_run(
         // gathering complete (processIceUpdatesCoro). They are also in the
         // offer SDP, so failures here are not fatal. A quit gives them up:
         // the thread must have ended before the process exits.
-        if let Some(url) = params.signaling_cap_url.as_deref().filter(|u| !u.is_empty()) {
+        if late {
+            let url = params.signaling_cap_url.clone().unwrap_or_default();
+            handler.spawn(send_candidates_late(http.clone(), url, viewer_session.clone(), handler.clone()));
+        } else if let Some(url) = params.signaling_cap_url.as_deref().filter(|u| !u.is_empty()) {
             let list = std::mem::take(&mut *handler.candidates.lock());
             let trickle = async {
                 if let Some(body) = protocol::build_ice_request(&list, false, &viewer_session)
@@ -935,7 +1028,7 @@ async fn negotiate_and_run(
             handler.stats.clone(),
             stop_rx.clone(),
         ));
-        session_loop(params, shared, cmd_rx, &mut ev_rx, pc, &handler.stats).await
+        session_loop(params, shared, cmd_rx, &mut ev_rx, pc, &handler.stats, running).await
     }
     .await;
 
@@ -954,6 +1047,42 @@ async fn negotiate_and_run(
         }
     }
     outcome
+}
+
+/// Connection test: our candidates sent as they come, after the answer, then
+/// the end of them (LLVoiceWebRTCConnection::processIceUpdatesCoro).
+async fn send_candidates_late(http: VoiceHttp, url: String, viewer_session: Llsd, handler: Arc<Handler>) {
+    let mut gathered = std::pin::pin!(async {
+        tokio::select! {
+            _ = handler.gathered.notified() => {}
+            _ = tokio::time::sleep(GATHER_TIMEOUT) => {}
+        }
+    });
+    let mut sent = Vec::new();
+    loop {
+        let done = tokio::select! {
+            _ = &mut gathered => true,
+            _ = tokio::time::sleep(UPDATE_PERIOD) => false,
+        };
+        let list = std::mem::take(&mut *handler.candidates.lock());
+        if let Some(body) = protocol::build_ice_request(&list, false, &viewer_session)
+            && let Err(e) = post_llsd(&http, &url, &body, HTTP_TIMEOUT).await
+        {
+            log::debug!("voice: ICE trickle failed: {e:?}");
+        }
+        sent.extend(list);
+        if let Some(wire) = &handler.wire {
+            wire.offered(ice_report::offered_kinds(&sent), true);
+        }
+        if done {
+            break;
+        }
+    }
+    if let Some(body) = protocol::build_ice_request(&[], true, &viewer_session)
+        && let Err(e) = post_llsd(&http, &url, &body, HTTP_TIMEOUT).await
+    {
+        log::debug!("voice: ICE completion failed: {e:?}");
+    }
 }
 
 /// Resolves once the viewer is quitting (`Shared::exiting`), looked at every
@@ -976,10 +1105,10 @@ async fn wait_shutdown(cmd_rx: &mut mpsc::UnboundedReceiver<Cmd>) {
 
 // A slow ICE peer still gets its full connection budget. Bound a separate
 // wait for the data channel after DTLS, even when ICE finishes at 29.9 s.
-fn connection_expired(started: Instant, connected_at: Option<Instant>, joined: bool, now: Instant) -> bool {
+fn connection_expired(started: Instant, connected_at: Option<Instant>, joined: bool, now: Instant, limit: Duration) -> bool {
     match connected_at {
-        Some(connected) => !joined && now.duration_since(connected) > CONNECT_TIMEOUT,
-        None => now.duration_since(started) > CONNECT_TIMEOUT,
+        Some(connected) => !joined && now.duration_since(connected) > limit,
+        None => now.duration_since(started) > limit,
     }
 }
 
@@ -990,7 +1119,12 @@ async fn session_loop(
     ev_rx: &mut mpsc::UnboundedReceiver<Event>,
     pc: &Arc<dyn PeerConnection>,
     stats: &LinkStats,
+    running: Option<&Running>,
 ) -> Outcome {
+    let limit = match &params.test {
+        Some(TestRole::Main(test)) => test.timing.connect,
+        _ => CONNECT_TIMEOUT,
+    };
     let spatial = params.channel.is_spatial();
     let started = Instant::now();
     let mut joined_since = None;
@@ -1036,6 +1170,9 @@ async fn session_loop(
                     match s {
                         RTCPeerConnectionState::Connected => {
                             connected_at.get_or_insert_with(Instant::now);
+                            if let Some(running) = running {
+                                running.wire.reached(Stage::Link);
+                            }
                             disconnected_since = None;
                         }
                         RTCPeerConnectionState::Disconnected => {
@@ -1105,6 +1242,9 @@ async fn session_loop(
                     }
                     if !matches!(*shared.status.lock(), VoiceStatus::Connected) {
                         shared.set_status(VoiceStatus::Connected);
+                        if let Some(running) = running {
+                            running.joined();
+                        }
                     }
                     if spatial {
                         // VOICE_STATE_SESSION_UP: the region we stand in
@@ -1131,7 +1271,7 @@ async fn session_loop(
                     shared.set_status(VoiceStatus::Error("voice connection lost".into()));
                     return Outcome::Retry;
                 }
-                if connection_expired(started, connected_at, joined, Instant::now()) {
+                if connection_expired(started, connected_at, joined, Instant::now(), limit) {
                     log_end(pc, End::TimedOut, started).await;
                     shared.set_status(VoiceStatus::Error("voice connection timed out".into()));
                     return Outcome::Retry;

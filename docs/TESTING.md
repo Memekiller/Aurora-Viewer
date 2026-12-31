@@ -16641,6 +16641,7 @@ What the inventory must show with these scenarios:
 | `AURORA_DEMO_STAFF=1` | A few demo residents count as Aurora team members or Linden Lab employees: their plate's light and their tag |
 | `AURORA_DEMO_VOICE_MENU=1`, `louder` or `muted` | The world menu of a resident in our voice channel, with their voice volume row first |
 | `AURORA_DEMO_VOICE_MODERATION=1` or `self` | Nearby voice moderation: the estate manager's entries, or a moderator muting us |
+| `AURORA_VOICE_TEST=round`, `demo` or a variant (`baseline`, `plain-socket`, `trickle`, `single-path`, `peer-priority`, `network-info`, `nominate-early`, `short-credentials`, `all`) | The voice connection test of issue #3364: the whole round, sample results in demo mode, or one variant alone |
 | `AURORA_VOICE_LEVEL_LOG=1` | Our own plate's voice level in the log, once a second (demo or grid) |
 | `AURORA_DEMO_FRIEND_PLATES=1` | "Full plates for friends only" for this run, without saving it |
 | `AURORA_DEMO_TAG_DISTANCE=1` | The distance in the name tags and the names colored by it, for this run |

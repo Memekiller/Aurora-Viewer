@@ -31,9 +31,11 @@
 use crate::world::calls::{CallChannel, CallMember, ChannelStatus};
 use aurora_audio::{AudioEngine, MicCapture, OVERDRIVEN_POWER_LEVEL};
 use aurora_net::parcel_flags;
+use aurora_voice::test_mode::{TestMode, TestRole, Variant};
 use aurora_voice::{ChannelKind, VoiceConnectParams, VoiceHttp, VoiceSession, VoiceStatus};
 use glam::{DVec3, Quat};
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
@@ -181,9 +183,55 @@ pub struct Voice {
     /// The avatar's and the camera's last global positions that were places
     /// in the agent's region ([`held_place`]).
     last_place: Option<(DVec3, DVec3)>,
+    /// The voice connection test of a test build (issue #3364).
+    test: Option<Arc<TestMode>>,
+}
+
+/// `AURORA_VOICE_TEST`: `round` runs the voice connection test in any build,
+/// a variant's name tries that one alone. A build with the `voice-test`
+/// feature runs it without the variable.
+fn test_wanted(variable: Option<&str>) -> Option<Option<Variant>> {
+    match variable {
+        Some(name) => {
+            let forced = Variant::from_id(name);
+            if forced.is_none() && !matches!(name, "round" | "demo") {
+                log::warn!("AURORA_VOICE_TEST: unknown variant, the whole round runs");
+            }
+            Some(forced)
+        }
+        None => cfg!(feature = "voice-test").then_some(None),
+    }
 }
 
 impl Voice {
+    /// The viewer's voice, with the connection test when this start runs it.
+    pub fn new() -> Self {
+        let variable = std::env::var("AURORA_VOICE_TEST").ok();
+        let test = test_wanted(variable.as_deref()).map(|forced| {
+            let dir = crate::logging::logs_dir().join("voice-test");
+            TestMode::new(dir, aurora_version::version().to_owned(), forced)
+        });
+        Self {
+            test,
+            ..Default::default()
+        }
+    }
+
+    pub fn test(&self) -> Option<&Arc<TestMode>> {
+        self.test.as_ref()
+    }
+
+    /// Runs the connection test again, or one variant alone.
+    pub fn test_again(&mut self, forced: Option<Variant>) {
+        let Some(test) = &self.test else { return };
+        test.restart(forced);
+        self.restart();
+    }
+
+    fn main_role(&self) -> Option<TestRole> {
+        self.test.clone().map(TestRole::Main)
+    }
+
     /// Drop capture and the transport; update reconnects to the wanted channel.
     pub fn restart(&mut self) {
         self.leave();
@@ -219,6 +267,10 @@ impl Voice {
     /// and LLVoiceWebRTCSpatialConnection::setMuteMic). False when `key` is
     /// not such a crossing.
     fn promote(&mut self, key: &ChannelKey) -> bool {
+        // the connection test follows the main connection alone
+        if self.test.is_some() {
+            return false;
+        }
         let Some((old_region, region)) = crossing(self.session.as_ref().map(|(k, _)| k), key) else {
             return false;
         };
@@ -241,9 +293,14 @@ impl Voice {
     /// others; none off the region-wide channel
     /// (estateSessionState::processConnectionStates).
     fn update_neighbours(&mut self, v: &VoiceInputs, engine: &AudioEngine) {
-        let Some(wanted) = wanted_neighbours(self.session.as_ref().map(|(k, _)| k), v) else {
+        let Some(mut wanted) = wanted_neighbours(self.session.as_ref().map(|(k, _)| k), v) else {
             return;
         };
+        let connected_with = self.test.as_ref().and_then(|t| t.connected());
+        // the connection test makes one connection at a time
+        if self.test.is_some() && connected_with.is_none() {
+            wanted.clear();
+        }
         let gone: Vec<u64> = self.neighbours.keys().filter(|h| !wanted.contains(h)).copied().collect();
         for handle in gone {
             if let Some(link) = self.neighbours.remove(&handle) {
@@ -268,6 +325,7 @@ impl Voice {
                 channel: ChannelKind::Local { parcel_local_id: None },
                 grid: v.grid.to_owned(),
                 stun_servers: None,
+                test: connected_with.map(TestRole::Follower),
             };
             let session = VoiceSession::connect(v.http.clone(), params, engine.voice_sink());
             session.set_primary(false);
@@ -500,6 +558,7 @@ impl Voice {
                             channel,
                             grid: v.grid.to_owned(),
                             stun_servers: None,
+                            test: self.main_role(),
                         };
                         let s = VoiceSession::connect(v.http.clone(), params, engine.voice_sink());
                         s.set_mic(self.mic.clone());
@@ -1250,6 +1309,7 @@ mod tests {
             channel: ChannelKind::Local { parcel_local_id: None },
             grid: "agni".into(),
             stun_servers: None,
+            test: None,
         };
         VoiceSession::connect(
             VoiceHttp::of_one_session(reqwest::Client::new()),

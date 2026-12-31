@@ -15,6 +15,9 @@ use uuid::Uuid;
 
 use crate::{ChannelKind, VoiceConnectParams, VoiceHttp, VoiceSession};
 
+#[path = "raw_ice_tests.rs"]
+mod raw_ice;
+
 pub(crate) static LOOPBACK_ONLY: AtomicBool = AtomicBool::new(false);
 
 /// Loopback candidates only; the sockets themselves are bound on 127.0.0.1
@@ -40,6 +43,8 @@ struct ServerState {
     peers: Mutex<Vec<Arc<dyn PeerConnection>>>,
     /// Opus payloads received from the client, in arrival order.
     rx_packets: Mutex<Vec<Vec<u8>>>,
+    /// Answers the offers in place of the webrtc-rs peer ([`raw_ice`]).
+    answer_with: Mutex<Option<Arc<dyn Fn(&str) -> Option<String> + Send + Sync>>>,
 }
 
 /// Callbacks of the fake server's peer connection.
@@ -215,7 +220,11 @@ fn start_fake_server(rt: tokio::runtime::Handle, state: Arc<ServerState>, other:
             } else {
                 let offer = body.get("jsep").get("sdp").to_string_value();
                 state.provision_bodies.lock().push(body);
-                let sdp = rt.block_on(make_answer(offer, state.clone(), other));
+                let answer_with = state.answer_with.lock().clone();
+                let sdp = match answer_with.and_then(|answer| answer(&offer)) {
+                    Some(answer) => answer,
+                    None => rt.block_on(make_answer(offer, state.clone(), other)),
+                };
                 let mut jsep = Llsd::new_map();
                 jsep.insert("type", "answer");
                 jsep.insert("sdp", sdp);
@@ -380,6 +389,9 @@ fn loopback_webrtc_session() {
     check_quit_while_logging_out();
     check_quit_while_signaling();
     check_shutdown_during_stun();
+    raw_ice::check_stun_packets();
+    raw_ice::check_each_variant();
+    raw_ice::check_round();
     LOOPBACK_ONLY.store(false, std::sync::atomic::Ordering::Relaxed);
 }
 
@@ -397,6 +409,7 @@ fn check_shutdown_during_stun() {
         channel: ChannelKind::Local { parcel_local_id: None },
         grid: "local".into(),
         stun_servers: Some(vec![format!("stun:{}", stun.local_addr().unwrap())]),
+        test: None,
     };
     let http = VoiceHttp::of_one_session(reqwest::Client::builder().no_proxy().build().unwrap());
     let session = VoiceSession::connect(http, params, VoiceSink::null());
@@ -427,6 +440,7 @@ fn check_quit_without_logout() {
         channel: ChannelKind::Local { parcel_local_id: Some(5) },
         grid: "agni".into(),
         stun_servers: Some(vec![]),
+        test: None,
     };
     let http = VoiceHttp::of_one_session(reqwest::Client::builder().no_proxy().build().unwrap());
     let (sink, _tap) = PcmSink::loopback(48_000);
@@ -465,6 +479,7 @@ fn check_quit_while_logging_out() {
         channel: ChannelKind::Local { parcel_local_id: Some(5) },
         grid: "agni".into(),
         stun_servers: Some(vec![]),
+        test: None,
     };
     let http = VoiceHttp::of_one_session(reqwest::Client::builder().no_proxy().build().unwrap());
     let (sink, _tap) = PcmSink::loopback(48_000);
@@ -513,6 +528,7 @@ fn check_quit_while_signaling() {
         channel: ChannelKind::Local { parcel_local_id: Some(5) },
         grid: "agni".into(),
         stun_servers: Some(vec![]),
+        test: None,
     };
     let http = VoiceHttp::of_one_session(reqwest::Client::builder().no_proxy().build().unwrap());
     let (sink, _tap) = PcmSink::loopback(48_000);
@@ -558,6 +574,7 @@ fn check_loopback_channel(channel: ChannelKind) {
         channel: channel.clone(),
         grid: "agni".into(),
         stun_servers: Some(vec![]),
+        test: None,
     };
     let http = VoiceHttp::of_one_session(reqwest::Client::builder().no_proxy().build().unwrap());
     let session = VoiceSession::connect(http, params, sink);
@@ -848,6 +865,7 @@ fn voice_shutdown_measurement() {
             channel: ChannelKind::Local { parcel_local_id: None },
             grid: "local".into(),
             stun_servers: Some(vec![]),
+            test: None,
         };
         let http = VoiceHttp::of_one_session(reqwest::Client::builder().no_proxy().build().unwrap());
         let (sink, tap) = PcmSink::loopback(48_000);
@@ -963,6 +981,7 @@ async fn voice_failure_cycles() {
         channel: ChannelKind::Local { parcel_local_id: None },
         grid: "local".into(),
         stun_servers: Some(vec![]),
+        test: None,
     };
     let http = VoiceHttp::of_one_session(reqwest::Client::builder().no_proxy().build().unwrap());
     let sink = Arc::new(Mutex::new(VoiceSink::null()));
@@ -999,7 +1018,7 @@ async fn voice_failure_cycles() {
             }
         };
         let outcome = tokio::time::timeout(Duration::from_secs(10), async {
-            tokio::join!(connect_once(&http, &params, &sink, &shared, &mut rx), reply).0
+            tokio::join!(connect_once(&http, &params, &sink, &shared, &mut rx, None), reply).0
         })
         .await
         .unwrap();
@@ -1023,9 +1042,21 @@ fn late_connection_still_has_time_to_join_the_channel() {
     let start = Instant::now();
     let late = start + CONNECT_TIMEOUT - Duration::from_millis(100);
     let joined = late + Duration::from_secs(1);
-    assert!(!connection_expired(start, None, false, late));
-    assert!(connection_expired(start, None, false, joined));
-    assert!(!connection_expired(start, Some(late), false, joined));
-    assert!(!connection_expired(start, Some(late), true, joined + CONNECT_TIMEOUT));
-    assert!(connection_expired(start, Some(late), false, joined + CONNECT_TIMEOUT));
+    assert!(!connection_expired(start, None, false, late, CONNECT_TIMEOUT));
+    assert!(connection_expired(start, None, false, joined, CONNECT_TIMEOUT));
+    assert!(!connection_expired(start, Some(late), false, joined, CONNECT_TIMEOUT));
+    assert!(!connection_expired(
+        start,
+        Some(late),
+        true,
+        joined + CONNECT_TIMEOUT,
+        CONNECT_TIMEOUT
+    ));
+    assert!(connection_expired(
+        start,
+        Some(late),
+        false,
+        joined + CONNECT_TIMEOUT,
+        CONNECT_TIMEOUT
+    ));
 }

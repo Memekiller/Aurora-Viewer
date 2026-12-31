@@ -169,7 +169,10 @@ fn install_now() -> Result<Vec<String>, String> {
         .into_iter()
         .filter(|dir| !is_own_applications(dir, &own))
         .any(|dir| dir.join(&id).is_file());
-    apply(&data, &exe, system, env!("AURORA_BUILD_PROFILE") == "release")
+    // a test build given to one person is no release: the menu keeps opening
+    // the viewer they installed
+    let release = env!("AURORA_BUILD_PROFILE") == "release" && !cfg!(feature = "voice-test");
+    apply(&data, &exe, system, release)
 }
 
 /// Whether `dir` is the user's own applications folder, by path or by the

@@ -43,6 +43,7 @@ pub mod bumps;
 pub(crate) mod command_search;
 pub mod sound_explorer;
 pub mod voice_controls;
+pub mod voice_test;
 // Bug report form (disabled, see main.rs):
 // pub mod bug_report;
 pub mod beacons;

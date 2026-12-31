@@ -410,6 +410,7 @@ mod update_notice;
 mod vehicle_hud;
 mod viewer_stats;
 mod viewfinder;
+mod voice_test;
 mod vr_start;
 mod wearable_editor;
 mod wearable_favorites;
@@ -1291,6 +1292,8 @@ pub struct App {
     bumps_ui: ui::bumps::BumpsUi,
     /// The toolbar's Voice controls window (`ui/voice_controls.rs`).
     voice_controls_ui: ui::voice_controls::VoiceControlsUi,
+    /// The voice connection test of a test build (`ui/voice_test.rs`).
+    voice_test_ui: ui::voice_test::VoiceTestUi,
     /// The Omnifilter Rules Editor (`ui/omnifilter.rs`).
     omnifilter_ui: ui::omnifilter::OmnifilterUi,
     /// Help › Grid status: the grid's feed (`app/grid_status.rs`), whether
@@ -2964,6 +2967,7 @@ impl App {
             group_titles_ui: Default::default(),
             bumps_ui: Default::default(),
             voice_controls_ui: Default::default(),
+            voice_test_ui: Default::default(),
             omnifilter_ui: Default::default(),
             grid_status: Default::default(),
             grid_status_listed: false,
@@ -3060,7 +3064,7 @@ impl App {
             lost_textures: Default::default(),
             media_ui: Default::default(),
             media_cursor: None,
-            voice: Default::default(),
+            voice: crate::voice::Voice::new(),
             voice_http,
             update_demo,
             updater,
@@ -25431,6 +25435,7 @@ impl App {
                 ) {
                     self.world.end_call();
                 }
+                self.voice_test_window(&ctx, &p);
                 let shown = self.stream_title_ui.show(
                     &ctx,
                     &p,

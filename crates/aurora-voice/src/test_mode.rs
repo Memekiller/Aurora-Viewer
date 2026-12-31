@@ -440,10 +440,11 @@ impl TestMode {
         if let Some(v) = inner.forced {
             let _ = writeln!(s, "Only this variant was asked for: {}", v.id());
         }
-        let _ = match inner.phase {
-            Phase::Connected(v) => writeln!(s, "RESULT: CONNECTED with variant {} ({})", v.number(), v.id()),
-            Phase::Failed => writeln!(s, "RESULT: NOT CONNECTED, the test is over"),
-            _ => writeln!(s, "RESULT: the test has not finished"),
+        // a success stays one after its session ended (a logout, a teleport)
+        let _ = match (inner.kept.filter(|_| inner.kept_proven), inner.phase) {
+            (Some(v), _) => writeln!(s, "RESULT: CONNECTED with variant {} ({})", v.number(), v.id()),
+            (None, Phase::Failed) => writeln!(s, "RESULT: NOT CONNECTED, the test is over"),
+            (None, _) => writeln!(s, "RESULT: the test has not finished"),
         };
         for a in &inner.attempts {
             attempt_text(&mut s, a);
@@ -775,6 +776,9 @@ pub(crate) mod tests {
         running.joined();
         assert_eq!(test.connected(), Some(Variant::PlainSocket));
         drop(running);
+        // the report sent after a logout says so at the top
+        let result = "RESULT: CONNECTED with variant 2 (plain-socket)";
+        assert!(folder.report().contains(result), "{}", folder.report());
         // a loss later on is an ordinary reconnection, whatever its number
         for _ in 0..3 {
             assert_eq!(fail(&test), Variant::PlainSocket);
@@ -783,7 +787,8 @@ pub(crate) mod tests {
         assert_eq!(fail(&next), Variant::PlainSocket);
         assert_eq!(fail(&next), Variant::Baseline, "it no longer connects: a new round");
         let report = folder.report();
-        assert!(report.contains("RESULT: CONNECTED with variant 2 (plain-socket)") || report.contains("Result: CONNECTED"));
+        assert_eq!(report.matches(result).count(), 1, "{report}");
+        assert!(report.contains("RESULT: the test has not finished"), "the second start");
         assert_eq!(report.matches("==== Aurora Viewer").count(), 2, "the earlier start stays");
     }
 
